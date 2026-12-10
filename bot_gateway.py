@@ -42,6 +42,9 @@ if not os.path.exists(CONFIG_PATH):
     print(f"❌ Error: Config file not found: {CONFIG_PATH}")
     sys.exit(1)
 
+# Caller label reported to the llm-router usage log via X-Caller header
+CALLER = "feishu-chenjia" if "chenjia" in os.path.basename(CONFIG_PATH) else "feishu-agent"
+
 with open(CONFIG_PATH, "r", encoding="utf-8") as f:
     config = json.load(f)
 
@@ -83,6 +86,70 @@ IS_LEGAL_BOT = (
     or tag == "chenjia"
     or "陈佳" in BOT_NAME
 )
+
+# ----------------- myai HTTP Engine (Gemini API via llm-router) -----------------
+# 合规说明: 个人版 Antigravity ToS 禁止把 agy 包进第三方 agent / 自动轮换账号;
+# 飞书机器人改走 Gemini API (newvps 上的 llm-router, OpenAI 兼容接口)。
+# key 与 eink/widget 共用同一份 /home/shenb/eink-server/.env, 不另存、不复制、不落盘。
+MYAI_ENV_PATH = "/home/shenb/eink-server/.env"
+MYAI_TIMEOUT = 180
+
+
+def _load_myai_settings():
+    """Reads EINK_LLM_API_URL / EINK_LLM_API_KEY / EINK_LLM_MODEL from the eink .env."""
+    url = key = model = None
+    try:
+        with open(MYAI_ENV_PATH, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                k, v = k.strip(), v.strip().strip("\"'")
+                if k == "EINK_LLM_API_URL":
+                    url = v
+                elif k == "EINK_LLM_API_KEY":
+                    key = v
+                elif k == "EINK_LLM_MODEL":
+                    model = v
+    except FileNotFoundError:
+        raise RuntimeError(f"myai 配置缺失: {MYAI_ENV_PATH} 不存在")
+    if not url or not key:
+        raise RuntimeError("myai 配置不完整: EINK_LLM_API_URL / EINK_LLM_API_KEY 缺失")
+    return url, key, model or "auto"
+
+
+def call_myai_chat(prompt: str, history_prompts=None) -> str:
+    """Single OpenAI-compatible chat-completions call via the myai router.
+
+    history_prompts: previous user prompts (short summaries) for follow-up context;
+    they are sent as one clearly-labelled context message, never as fabricated
+    assistant replies. Returns the assistant text, stripped. Raises on failure.
+    """
+    url, key, model = _load_myai_settings()
+    messages = []
+    if history_prompts:
+        ctx = "\n".join(f"- {p}" for p in history_prompts if p)
+        if ctx:
+            messages.append({"role": "user", "content": f"此前提问摘要（仅供参考上文，请勿复述）：\n{ctx}"})
+    messages.append({"role": "user", "content": prompt})
+    resp = requests.post(
+        url,
+        json={"model": model, "messages": messages, "temperature": 0.3},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}", "X-Caller": CALLER},
+        timeout=MYAI_TIMEOUT,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"myai HTTP {resp.status_code}: {resp.text[:300]}")
+    data = resp.json()
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError(f"myai 返回格式异常: {str(data)[:300]}")
+    if not content or not content.strip():
+        raise RuntimeError("myai 返回空内容")
+    return content.strip()
+
 
 # Model Aliases & Override Matching
 MODEL_ALIASES = {
@@ -489,6 +556,13 @@ def cmd_status(session_key: str, message_id: str, parts: list, parent_chat_id: s
 def cmd_model(session_key: str, message_id: str, parts: list, parent_chat_id: str = None):
     sess = session_mgr.get_session(session_key, parent_chat_id)
     cur_model = sess.get("model") or DEFAULT_MODEL
+    if config.get("engine", "agy").lower() == "myai":
+        reply_message(message_id,
+            "🤖 【模型配置状态】\n"
+            "• 当前引擎: myai (Gemini API 路由, 模型自动选型)\n"
+            "• 模型切换已暂停: `/model pro/sonnet/opus` 等指令暂不生效, 所有请求统一走路由自动选型。\n"
+            "• 恢复 agy 模型切换需管理员改回引擎配置。")
+        return
 
     if len(parts) < 2 or parts[1].lower() in ["list", "show", "status", "ls"]:
         msg = (
@@ -1164,6 +1238,423 @@ def parse_post_message(msg_id: str, raw_content_str: str) -> Tuple[List[Dict[str
     return attachments, clean_text
 
 
+PENDING_MD_CONVERSIONS: Dict[str, List[Dict[str, str]]] = {}
+
+
+def build_md_convert_choice_card(session_key: str, md_files: List[Dict[str, str]]) -> dict:
+    """Build an interactive Feishu card offering '加目录' vs '不加目录' for uploaded Markdown files."""
+    file_list_md = "\n".join([f"• 《{item['file_name']}》" for item in md_files])
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": "📄 检测到 Markdown 文件 · 请选择转 Word 模式"},
+            "template": "blue",
+        },
+        "elements": [
+            {
+                "tag": "div",
+                "text": {
+                    "tag": "lark_md",
+                    "content": (
+                        f"已接收以下 Markdown 文件：\n{file_list_md}\n\n"
+                        f"请选择转换方式（也可直接回复 **1** / **加目录** 或 **2** / **不加目录**）：\n"
+                        f"• **选项 1（加目录）**：保留封面样式、独立分页生成 Word 自动目录、标准字号与公式排版\n"
+                        f"• **选项 2（不加目录）**：同上排版规范，但去掉目录页直接输出正文"
+                    ),
+                },
+            },
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "1. 加目录"},
+                        "type": "primary",
+                        "value": {"cmd": "md_to_docx", "include_toc": True, "session_key": session_key},
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "2. 不加目录"},
+                        "type": "default",
+                        "value": {"cmd": "md_to_docx", "include_toc": False, "session_key": session_key},
+                    },
+                ],
+            },
+        ],
+    }
+
+
+def execute_md_to_docx_conversion(session_key: str, message_id: str, include_toc: bool):
+    """Run Markdown -> DOCX conversion for pending .md files in the session."""
+    items = PENDING_MD_CONVERSIONS.get(session_key)
+    if not items:
+        reply_message(message_id, "⚠️ 当前没有待转换的 Markdown 文件，请先上传 `.md` 文件。")
+        return
+
+    mode_label = "加目录" if include_toc else "不加目录"
+    converted_links = []
+    errors = []
+
+    try:
+        import secrets
+        import shutil
+        import urllib.parse
+        import md_to_docx
+
+        clip_docx_dir = "/home/shenb/agy/web-clipper/data/docx"
+        os.makedirs(clip_docx_dir, exist_ok=True)
+
+        for item in items:
+            file_name = item["file_name"]
+            dest_path = item["dest_path"]
+            materials_dir = item["materials_dir"]
+            timestamp = item["timestamp"]
+            try:
+                stem = os.path.splitext(file_name)[0]
+                safe_stem = re.sub(r'[\\/*?:"<>|]', "_", stem).strip() or "document"
+                suffix = "" if include_toc else "_无目录"
+                out_name = f"{safe_stem}{suffix}"
+                clip_id = secrets.token_hex(5)
+                public_docx_path = os.path.join(clip_docx_dir, f"{clip_id}.docx")
+                local_docx_path = os.path.join(materials_dir, f"{timestamp}_{out_name}.docx")
+
+                md_to_docx.convert_markdown_to_docx(dest_path, public_docx_path, include_toc=include_toc)
+                shutil.copy2(public_docx_path, local_docx_path)
+
+                # 记录最近生成的 Word 文件，供后续点击【word转pdf】直接作为输入
+                docx_item = {
+                    "file_name": f"{out_name}.docx",
+                    "dest_path": local_docx_path,
+                    "materials_dir": materials_dir,
+                    "timestamp": timestamp,
+                }
+                MYBOT_LAST_GENERATED_DOCX[session_key] = docx_item
+                try:
+                    session_mgr.add_pending_file(session_key, {
+                        "name": f"{out_name}.docx",
+                        "path": local_docx_path,
+                        "txt_path": "",
+                        "rendered_pages": [],
+                        "resource_type": "file",
+                        "size_kb": round(os.path.getsize(local_docx_path) / 1024, 1),
+                        "char_count": 0,
+                        "uploaded_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    })
+                except Exception:
+                    pass
+
+                encoded_stem = urllib.parse.quote(out_name)
+                download_url = f"https://my.hugehot.com/clip/docx/{clip_id}/{encoded_stem}.docx"
+                converted_links.append((f"{out_name}.docx", download_url))
+                print(f"[MD->DOCX] ({mode_label}) {dest_path} -> {public_docx_path} ({download_url})")
+            except Exception as conv_err:
+                print(f"[MD->DOCX Error] {conv_err}")
+                errors.append(f"⚠️ 《{file_name}》转换失败: {conv_err}")
+    except Exception as e:
+        reply_message(message_id, f"⚠️ 转换模块初始化失败: {e}")
+        return
+
+    if converted_links:
+        links_md = "\n".join([f"• **{name}**：{url}" for name, url in converted_links])
+        msg = (
+            f"📄 **【Markdown 已转为 Word (.docx) · 模式：{mode_label}】**\n"
+            f"{links_md}\n"
+            f"⏳ 以上临时下载地址保留 **24 小时**，过期自动清理。"
+        )
+        if errors:
+            msg += "\n\n" + "\n".join(errors)
+        reply_message(message_id, msg)
+    elif errors:
+        reply_message(message_id, "\n".join(errors))
+
+
+# mybot 菜单栏待输入模式状态机: session_key -> "md_to_word" | "word_to_pdf" | "pdf_compress" | "ai_clip" | "wechat_clip"
+MYBOT_PENDING_MODE: Dict[str, str] = {}
+# 记录每个会话最近一次 md转word 生成的 .docx，供点击【word转pdf】直接衔接转换
+MYBOT_LAST_GENERATED_DOCX: Dict[str, Dict[str, str]] = {}
+
+_DIRECT_FILE_EXTS = (".md", ".markdown", ".docx", ".doc", ".pdf")
+
+
+def _detect_direct_file_ext(url: str) -> str:
+    """判断 URL 路径是否直接指向 .md / .markdown / .docx / .doc / .pdf 文件。"""
+    import urllib.parse
+    path = urllib.parse.unquote(urllib.parse.urlparse(url).path or "").lower()
+    for ext in _DIRECT_FILE_EXTS:
+        if path.endswith(ext):
+            return ext
+    return ""
+
+
+def download_file_from_url(session_key: str, url: str, default_ext: str = "") -> Dict[str, str]:
+    """从 HTTP(S) 链接下载文件到当前会话的隔离 materials 目录。"""
+    import urllib.parse
+
+    case_dir = session_mgr.get_or_create_case_dir(session_key, for_upload=True)
+    materials_dir = os.path.join(case_dir, "materials")
+    os.makedirs(materials_dir, exist_ok=True)
+
+    resp = requests.get(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; mybot/1.0)"},
+        timeout=45,
+        allow_redirects=True,
+        stream=True,
+    )
+    resp.raise_for_status()
+
+    # 推断文件名（优先 Content-Disposition，其次 URL path）
+    file_name = ""
+    cd = resp.headers.get("Content-Disposition", "")
+    m_star = re.search(r"filename\*=UTF-8''([^;\r\n]+)", cd, re.IGNORECASE)
+    if m_star:
+        file_name = urllib.parse.unquote(m_star.group(1).strip().strip('"'))
+    else:
+        m_plain = re.search(r'filename="?([^";\r\n]+)"?', cd, re.IGNORECASE)
+        if m_plain:
+            file_name = urllib.parse.unquote(m_plain.group(1).strip())
+
+    if not file_name:
+        url_path = urllib.parse.unquote(urllib.parse.urlparse(resp.url or url).path or "")
+        file_name = os.path.basename(url_path.rstrip("/"))
+
+    if not file_name:
+        file_name = f"downloaded{default_ext or '.bin'}"
+
+    # 若文件名无扩展名，按 Content-Type 或 default_ext 补齐
+    _, cur_ext = os.path.splitext(file_name)
+    if not cur_ext:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "pdf" in ctype:
+            file_name += ".pdf"
+        elif "wordprocessingml" in ctype or "msword" in ctype:
+            file_name += ".docx"
+        elif "markdown" in ctype or "text/plain" in ctype:
+            file_name += default_ext or ".md"
+        elif default_ext:
+            file_name += default_ext
+
+    safe_name = re.sub(r'[\\/*?:"<>|]', "_", file_name).strip() or f"file{default_ext}"
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    dest_path = os.path.join(materials_dir, f"{timestamp}_{safe_name}")
+
+    max_bytes = 100 * 1024 * 1024  # 100MB 上限
+    total = 0
+    with open(dest_path, "wb") as f:
+        for chunk in resp.iter_content(chunk_size=65536):
+            if chunk:
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError("链接文件超过 100MB 大小限制")
+                f.write(chunk)
+
+    if total == 0:
+        raise RuntimeError("下载的文件内容为空")
+
+    return {
+        "file_name": safe_name,
+        "dest_path": dest_path,
+        "materials_dir": materials_dir,
+        "timestamp": timestamp,
+        "size_bytes": total,
+    }
+
+
+def handle_file_url_for_mybot(session_key: str, message_id: str, url: str, mode: str = "") -> None:
+    """处理 mybot 收到的 .md / .docx / .doc / .pdf 文件链接，按模式或文件类型自动分派。"""
+    ext_hint = _detect_direct_file_ext(url)
+    default_ext = ext_hint or (
+        ".md" if mode == "md_to_word" else (".docx" if mode == "word_to_pdf" else (".pdf" if mode == "pdf_compress" else ""))
+    )
+    try:
+        item = download_file_from_url(session_key, url, default_ext=default_ext)
+    except Exception as e:
+        reply_message(message_id, f"⚠️ 文件链接下载失败：{e}")
+        return
+
+    file_name = item["file_name"]
+    lower_fn = file_name.lower()
+
+    # 记录到当前会话 pending_files，便于后续衔接操作
+    try:
+        session_mgr.add_pending_file(session_key, {
+            "name": file_name,
+            "path": item["dest_path"],
+            "txt_path": "",
+            "rendered_pages": [],
+            "resource_type": "file",
+            "size_kb": round(item["size_bytes"] / 1024, 1),
+            "char_count": 0,
+            "uploaded_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+    except Exception:
+        pass
+
+    if mode == "md_to_word" or (not mode and lower_fn.endswith((".md", ".markdown"))):
+        PENDING_MD_CONVERSIONS[session_key] = [item]
+        MYBOT_PENDING_MODE.pop(session_key, None)
+        choice_card = build_md_convert_choice_card(session_key, [item])
+        reply_message(message_id, choice_card, "interactive")
+        return
+
+    if mode == "word_to_pdf" or (not mode and lower_fn.endswith((".docx", ".doc"))):
+        reply_message(message_id, f"⏳ 已从链接获取《{file_name}》，正在转为 PDF 并按平衡算法压缩...")
+        execute_word_to_pdf_conversion(session_key, message_id, [item])
+        return
+
+    if mode == "pdf_compress" or (not mode and lower_fn.endswith(".pdf")):
+        reply_message(message_id, f"⏳ 已从链接获取《{file_name}》，正在执行 PDF 平衡算法压缩...")
+        execute_pdf_balanced_compression(session_key, message_id, [item])
+        return
+
+    reply_message(message_id, f"⚠️ 已下载《{file_name}》，但该文件类型与当前模式不匹配，请检查链接。")
+
+
+def _fmt_size_human(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.2f} MB"
+    return f"{num_bytes / 1024:.1f} KB"
+
+
+def execute_word_to_pdf_conversion(session_key: str, message_id: str, items: List[Dict[str, str]]):
+    """将 Word (.docx/.doc) 转为 PDF，并按平衡算法压缩，返回 24 小时公网下载链接。"""
+    import secrets
+    import shutil
+    import urllib.parse
+    import pdf_tools
+
+    clip_pdf_dir = "/home/shenb/agy/web-clipper/data/pdf"
+    os.makedirs(clip_pdf_dir, exist_ok=True)
+
+    results = []
+    errors = []
+    for item in items:
+        file_name = item["file_name"]
+        dest_path = item["dest_path"]
+        materials_dir = item.get("materials_dir") or os.path.dirname(dest_path)
+        timestamp = item.get("timestamp") or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        try:
+            stem = os.path.splitext(file_name)[0]
+            safe_stem = re.sub(r'[\\/*?:"<>|]', "_", stem).strip() or "document"
+            out_name = f"{safe_stem}_压缩版"
+            clip_id = secrets.token_hex(5)
+            public_pdf_path = os.path.join(clip_pdf_dir, f"{clip_id}.pdf")
+            local_pdf_path = os.path.join(materials_dir, f"{timestamp}_{out_name}.pdf")
+
+            res = pdf_tools.convert_word_to_pdf(dest_path, public_pdf_path, compress=True)
+            shutil.copy2(public_pdf_path, local_pdf_path)
+
+            encoded_stem = urllib.parse.quote(out_name)
+            download_url = f"https://my.hugehot.com/clip/pdf/{clip_id}/{encoded_stem}.pdf"
+            raw_sz = res.get("raw_pdf_size", res.get("orig_size", 0))
+            new_sz = res.get("new_size", 0)
+            saved_pct = res.get("saved_pct", 0.0)
+            method = res.get("method", "平衡算法")
+            results.append(
+                f"• **{out_name}.pdf**\n"
+                f"  体积：{_fmt_size_human(raw_sz)} → {_fmt_size_human(new_sz)}（节省 {saved_pct}% · {method}）\n"
+                f"  下载：{download_url}"
+            )
+            print(f"[WORD->PDF] {dest_path} -> {public_pdf_path} ({download_url})")
+        except Exception as e:
+            print(f"[WORD->PDF Error] {e}")
+            errors.append(f"⚠️ 《{file_name}》转 PDF 失败：{e}")
+
+    MYBOT_PENDING_MODE.pop(session_key, None)
+    if results:
+        msg = (
+            "📄 **【Word 已转为 PDF · 平衡算法压缩完成】**\n\n"
+            + "\n\n".join(results)
+            + "\n\n⏳ 以上临时下载地址保留 **24 小时**，过期自动清理。"
+        )
+        if errors:
+            msg += "\n\n" + "\n".join(errors)
+        reply_message(message_id, msg)
+    elif errors:
+        reply_message(message_id, "\n".join(errors))
+
+
+def execute_pdf_balanced_compression(session_key: str, message_id: str, items: List[Dict[str, str]]):
+    """对上传的 PDF 按平衡算法进行压缩，返回 24 小时公网下载链接。"""
+    import secrets
+    import shutil
+    import urllib.parse
+    import pdf_tools
+
+    clip_pdf_dir = "/home/shenb/agy/web-clipper/data/pdf"
+    os.makedirs(clip_pdf_dir, exist_ok=True)
+
+    results = []
+    errors = []
+    for item in items:
+        file_name = item["file_name"]
+        dest_path = item["dest_path"]
+        materials_dir = item.get("materials_dir") or os.path.dirname(dest_path)
+        timestamp = item.get("timestamp") or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        try:
+            stem = os.path.splitext(file_name)[0]
+            safe_stem = re.sub(r'[\\/*?:"<>|]', "_", stem).strip() or "document"
+            out_name = f"{safe_stem}_压缩版"
+            clip_id = secrets.token_hex(5)
+            public_pdf_path = os.path.join(clip_pdf_dir, f"{clip_id}.pdf")
+            local_pdf_path = os.path.join(materials_dir, f"{timestamp}_{out_name}.pdf")
+
+            res = pdf_tools.compress_pdf_balanced(dest_path, public_pdf_path)
+            shutil.copy2(public_pdf_path, local_pdf_path)
+
+            encoded_stem = urllib.parse.quote(out_name)
+            download_url = f"https://my.hugehot.com/clip/pdf/{clip_id}/{encoded_stem}.pdf"
+            orig_sz = res.get("orig_size", 0)
+            new_sz = res.get("new_size", 0)
+            saved_pct = res.get("saved_pct", 0.0)
+            method = res.get("method", "平衡算法")
+            results.append(
+                f"• **{out_name}.pdf**\n"
+                f"  体积：{_fmt_size_human(orig_sz)} → {_fmt_size_human(new_sz)}（节省 {saved_pct}% · {method}）\n"
+                f"  下载：{download_url}"
+            )
+            print(f"[PDF Compress] {dest_path} -> {public_pdf_path} ({download_url})")
+        except Exception as e:
+            print(f"[PDF Compress Error] {e}")
+            errors.append(f"⚠️ 《{file_name}》压缩失败：{e}")
+
+    MYBOT_PENDING_MODE.pop(session_key, None)
+    if results:
+        msg = (
+            "🗜️ **【PDF 平衡算法压缩完成】**\n\n"
+            + "\n\n".join(results)
+            + "\n\n⏳ 以上临时下载地址保留 **24 小时**，过期自动清理。"
+        )
+        if errors:
+            msg += "\n\n" + "\n".join(errors)
+        reply_message(message_id, msg)
+    elif errors:
+        reply_message(message_id, "\n".join(errors))
+
+
+def on_card_action(data) -> Any:
+    """Handle Feishu interactive card button clicks (e.g. md_to_docx choices)."""
+    try:
+        ev = data.event
+        action = ev.action
+        val = action.value or {}
+        if isinstance(val, str):
+            val = json.loads(val)
+        if val.get("cmd") == "md_to_docx":
+            session_key = val.get("session_key", "")
+            include_toc = bool(val.get("include_toc", True))
+            open_msg_id = ev.context.open_message_id if ev.context else ""
+            if session_key and open_msg_id:
+                executor.submit(execute_md_to_docx_conversion, session_key, open_msg_id, include_toc)
+            mode_label = "加目录" if include_toc else "不加目录"
+            return lark.event.callback.model.p2_card_action_trigger.P2CardActionTriggerResponse({
+                "toast": {"type": "info", "content": f"正在按【{mode_label}】模式生成 Word 文档..."}
+            })
+    except Exception as e:
+        print(f"[Feishu CardAction Error] {e}")
+    return None
+
+
 def handle_incoming_files_batch(
     session_key: str,
     message_id: str,
@@ -1189,8 +1680,12 @@ def handle_incoming_files_batch(
 
         saved_notes = []
         all_warnings = []
+        pending_md_items = []
+        pending_word_to_pdf_items = []
+        pending_pdf_compress_items = []
         pending = []
         total_batch_bytes = 0
+        active_mybot_mode = MYBOT_PENDING_MODE.get(session_key, "") if not IS_LEGAL_BOT else ""
 
         # Send initial progress card immediately so the user sees instant feedback!
         init_card = card_builder.build_upload_progress_card(
@@ -1270,6 +1765,28 @@ def handle_incoming_files_batch(
                 )
                 patch_message_card(progress_msg_id, card)
 
+            # Fast path for mybot format conversion modes (skip heavy OCR/text extraction)
+            lower_fn = file_name.lower()
+            if active_mybot_mode == "word_to_pdf" and lower_fn.endswith((".docx", ".doc")):
+                pending_word_to_pdf_items.append({
+                    "file_name": file_name,
+                    "dest_path": dest_path,
+                    "materials_dir": materials_dir,
+                    "timestamp": timestamp,
+                })
+                saved_notes.append(f"已接收《{file_name}》（{file_size_kb} KB），正在转为 PDF 并平衡压缩...")
+                continue
+
+            if active_mybot_mode == "pdf_compress" and lower_fn.endswith(".pdf"):
+                pending_pdf_compress_items.append({
+                    "file_name": file_name,
+                    "dest_path": dest_path,
+                    "materials_dir": materials_dir,
+                    "timestamp": timestamp,
+                })
+                saved_notes.append(f"已接收《{file_name}》（{file_size_kb} KB），正在按平衡算法压缩...")
+                continue
+
             # Update status to extracting/preprocessing
             on_extract_status("extracting", "正在解压并预处理文档内容...")
 
@@ -1301,6 +1818,47 @@ def handle_incoming_files_batch(
                 "uploaded_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             })
             saved_notes.append(f"已接收《{file_name}》（{file_size_kb} KB）{extract_note}")
+
+            # Queue Markdown (.md / .markdown) files for user choice: 加目录 vs 不加目录
+            if file_name.lower().endswith((".md", ".markdown")):
+                pending_md_items.append({
+                    "file_name": file_name,
+                    "dest_path": dest_path,
+                    "materials_dir": materials_dir,
+                    "timestamp": timestamp,
+                })
+
+        if pending_word_to_pdf_items:
+            if progress_msg_id:
+                done_card = card_builder.build_upload_progress_card(
+                    file_name=summary_name,
+                    status_stage="complete",
+                    current_bytes=total_batch_bytes,
+                    total_bytes=total_batch_bytes,
+                    current_idx=total_files,
+                    total_files=total_files,
+                    detail_msg="文件已接收，正在执行 Word 转 PDF 及平衡算法压缩...",
+                    is_legal_bot=IS_LEGAL_BOT
+                )
+                patch_message_card(progress_msg_id, done_card)
+            execute_word_to_pdf_conversion(session_key, message_id, pending_word_to_pdf_items)
+            return
+
+        if pending_pdf_compress_items:
+            if progress_msg_id:
+                done_card = card_builder.build_upload_progress_card(
+                    file_name=summary_name,
+                    status_stage="complete",
+                    current_bytes=total_batch_bytes,
+                    total_bytes=total_batch_bytes,
+                    current_idx=total_files,
+                    total_files=total_files,
+                    detail_msg="文件已接收，正在执行 PDF 平衡算法压缩...",
+                    is_legal_bot=IS_LEGAL_BOT
+                )
+                patch_message_card(progress_msg_id, done_card)
+            execute_pdf_balanced_compression(session_key, message_id, pending_pdf_compress_items)
+            return
 
         if not saved_notes and all_warnings:
             err_card = card_builder.build_upload_progress_card(
@@ -1361,6 +1919,11 @@ def handle_incoming_files_batch(
             )
         reply_message(message_id, done_prompt)
 
+        if pending_md_items:
+            PENDING_MD_CONVERSIONS[session_key] = pending_md_items
+            choice_card = build_md_convert_choice_card(session_key, pending_md_items)
+            reply_message(message_id, choice_card, "interactive")
+
         # If user sent a substantive prompt together with the files in a 'post' message, execute it immediately
         norm_acc = accompanying_text.strip("。！!？? \t\r\n")
         if accompanying_text and norm_acc not in UPLOAD_DONE_TRIGGERS and norm_acc not in NEW_CASE_TRIGGERS:
@@ -1384,7 +1947,7 @@ def handle_incoming_file(session_key: str, message_id: str, file_key: str, file_
 
 # ----------------- Agent Task Execution -----------------
 def execute_agent_task(session_key: str, message_id: str, prompt: str, parent_chat_id: str = None):
-    """Executes prompt via agy CLI serialized per session_key and returns response."""
+    """Executes prompt via the configured engine (agy CLI / pi / myai HTTP) serialized per session_key and returns response."""
     file_busy = is_session_file_busy(session_key)
     if file_busy:
         fn = file_busy.get("file_name", "案卷材料")
@@ -1526,17 +2089,29 @@ def execute_agent_task(session_key: str, message_id: str, prompt: str, parent_ch
         )
         progress_msg_id = reply_message(message_id, init_card, "interactive")
 
-        cmd = [
-            "/usr/local/bin/agy",
-            "--model", target_model,
-            "--output-format", "stream-json",
-            "--dangerously-skip-permissions"
-        ]
-        if conv_id:
-            cmd.extend(["--conversation", conv_id])
+        engine = config.get("engine", "agy").lower()
+        if engine == "pi":
+            cmd = [
+                "/usr/local/bin/pi",
+                "--mode", "json",
+                "-p"
+            ]
+            if conv_id:
+                cmd.extend(["--session-id", conv_id])
+            if target_model and target_model != "default":
+                cmd.extend(["--model", target_model])
+        else:
+            cmd = [
+                "/usr/local/bin/agy",
+                "--model", target_model,
+                "--output-format", "stream-json",
+                "--dangerously-skip-permissions"
+            ]
+            if conv_id:
+                cmd.extend(["--conversation", conv_id])
 
         model_tag = f" [特别说明: {override_model}]" if override_model else ""
-        print(f"[Agent] Running in {work_dir} [{conv_id or 'NEW'}] (Model: {target_model}{model_tag}): {clean_prompt[:50]}...")
+        print(f"[Agent:{engine}] Running in {work_dir} [{conv_id or 'NEW'}] (Model: {target_model}{model_tag}): {clean_prompt[:50]}...")
 
         start_t = time.time()
         state = {
@@ -1580,108 +2155,161 @@ def execute_agent_task(session_key: str, message_id: str, prompt: str, parent_ch
         ticker.start()
 
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=work_dir,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1
-            )
-
-            # Asynchronously pipe actual_prompt into stdin to bypass Linux MAX_ARG_STRLEN (128KB) limit
-            def write_stdin():
+            if engine == "myai":
+                # myai HTTP 引擎: 不起子进程, 直接调 Gemini API 路由; 进度卡/回帖/会话记录走共用收尾
                 try:
-                    proc.stdin.write(actual_prompt)
-                    proc.stdin.flush()
-                    proc.stdin.close()
-                except Exception as ex:
-                    print(f"[Agent] Stdin write error: {ex}")
+                    _hist = [h.get("prompt", "") for h in (sess.get("history") or [])[-6:]]
+                    state["final_response"] = call_myai_chat(actual_prompt, _hist)
+                    try:
+                        _cur = session_mgr.get_session(session_key)
+                        session_mgr.update_conversation(session_key, _cur.get("conversation_id") or "myai", clean_prompt)
+                    except Exception:
+                        pass
+                except Exception as _e:
+                    state["stderr_lines"].append(str(_e))
+                state["done"] = True
+                total_elapsed = int(time.time() - start_t)
+                if not state["final_response"]:
+                    err = "\n".join(state["stderr_lines"][-5:]) or "myai 调用失败"
+                    print(f"[Agent Error] {err}")
+                    if progress_msg_id:
+                        err_card = card_builder.build_ai_progress_card(
+                            task_title=display_title,
+                            status_stage="error",
+                            elapsed_seconds=total_elapsed,
+                            step_desc=err,
+                            is_legal_bot=IS_LEGAL_BOT
+                        )
+                        patch_message_card(progress_msg_id, err_card)
+                    reply_message(message_id, f"❌ 执行异常 ({total_elapsed}s):\n{err}")
+                    return
+            else:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=work_dir,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1
+                )
 
-            stdin_thread = threading.Thread(target=write_stdin, daemon=True)
-            stdin_thread.start()
+                # Asynchronously pipe actual_prompt into stdin to bypass Linux MAX_ARG_STRLEN (128KB) limit
+                def write_stdin():
+                    try:
+                        proc.stdin.write(actual_prompt)
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    except Exception as ex:
+                        print(f"[Agent] Stdin write error: {ex}")
 
-            # Read stderr in background
-            def read_stderr():
-                for eline in proc.stderr:
-                    if eline.strip():
-                        state["stderr_lines"].append(eline.strip())
-            stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-            stderr_thread.start()
+                stdin_thread = threading.Thread(target=write_stdin, daemon=True)
+                stdin_thread.start()
 
-            for line in iter(proc.stdout.readline, ""):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    evt = json.loads(line)
-                    ev_type = evt.get("event")
-                    if ev_type == "init":
-                        cid = evt.get("conversation_id")
-                        if cid:
-                            state["new_cid"] = cid
-                    elif ev_type == "step_update":
-                        state["step_count"] += 1
-                        su = evt.get("step_update", {})
-                        stype = su.get("step_type")
-                        if stype == "tool":
-                            tname = su.get("tool_name", "")
-                            tinfo = su.get("tool_info", {}).get("parameters", {})
-                            if tname in ("view_file", "read_file"):
-                                p = tinfo.get("Path", "")
-                                fn = os.path.basename(p) if p else "证据材料"
-                                state["step_desc"] = f"正在精读在案证据《{fn}》..."
-                            elif tname == "run_command":
-                                summary = tinfo.get("toolSummary", "")
-                                cmd_str = tinfo.get("CommandLine", "")
-                                if summary:
-                                    clean_s = summary.strip('\"')
-                                    state["step_desc"] = f"正在执行分析: {clean_s}..."
-                                elif "ocr" in cmd_str.lower() or "tesseract" in cmd_str.lower():
-                                    state["step_desc"] = "正在对案卷扫描件进行多线程高精度图文识别..."
-                                elif "pdftoppm" in cmd_str.lower():
-                                    state["step_desc"] = "正在渲染案卷扫描件高清原件..."
-                                else:
-                                    state["step_desc"] = "正在核验案件事实与法条要件..."
-                            elif tname == "write_to_file":
-                                state["step_desc"] = "正在起草撰写实务文书正文..."
-                            elif tname == "manage_task":
-                                state["step_desc"] = "正在并行调度背景审读与比对任务..."
-                            elif tname == "schedule":
-                                state["step_desc"] = "正在等待证据审查与图文解析收尾..."
-                        elif stype == "agent_response":
-                            txt = su.get("content", "").strip()
-                            if txt and not txt.startswith("`") and len(txt) > 2:
-                                first_line = txt.split("\n")[0][:45]
-                                state["step_desc"] = f"正在研判: {first_line}..."
-                    elif ev_type == "result":
-                        res_obj = evt.get("result", {})
-                        state["final_response"] = res_obj.get("response", "")
-                        cid = res_obj.get("conversation_id")
-                        if cid:
-                            state["new_cid"] = cid
-                except Exception:
-                    pass
+                # Read stderr in background
+                def read_stderr():
+                    for eline in proc.stderr:
+                        if eline.strip():
+                            state["stderr_lines"].append(eline.strip())
+                stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+                stderr_thread.start()
 
-            proc.wait(timeout=30)
-            state["done"] = True
-            total_elapsed = int(time.time() - start_t)
+                for line in iter(proc.stdout.readline, ""):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        evt = json.loads(line)
+                        if engine == "pi":
+                            p_type = evt.get("type")
+                            if p_type == "session":
+                                cid = evt.get("id")
+                                if cid:
+                                    state["new_cid"] = cid
+                            elif p_type == "tool_call":
+                                state["step_count"] += 1
+                                tname = evt.get("tool") or evt.get("name") or "工具"
+                                state["step_desc"] = f"正在调用工具: {tname}..."
+                            elif p_type in ("message_start", "message_update", "message_end"):
+                                msg = evt.get("message", {})
+                                if msg.get("role") == "assistant":
+                                    content = msg.get("content", [])
+                                    if isinstance(content, list):
+                                        texts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+                                        txt = "".join(texts).strip()
+                                        if txt:
+                                            state["final_response"] = txt
+                                            first_line = txt.split("\n")[0][:45]
+                                            state["step_desc"] = f"正在回复: {first_line}..."
+                                    elif isinstance(content, str) and content.strip():
+                                        state["final_response"] = content.strip()
+                        else:
+                            ev_type = evt.get("event")
+                            if ev_type == "init":
+                                cid = evt.get("conversation_id")
+                                if cid:
+                                    state["new_cid"] = cid
+                            elif ev_type == "step_update":
+                                state["step_count"] += 1
+                                su = evt.get("step_update", {})
+                                stype = su.get("step_type")
+                                if stype == "tool":
+                                    tname = su.get("tool_name", "")
+                                    tinfo = su.get("tool_info", {}).get("parameters", {})
+                                    if tname in ("view_file", "read_file"):
+                                        p = tinfo.get("Path", "")
+                                        fn = os.path.basename(p) if p else "证据材料"
+                                        state["step_desc"] = f"正在精读在案证据《{fn}》..."
+                                    elif tname == "run_command":
+                                        summary = tinfo.get("toolSummary", "")
+                                        cmd_str = tinfo.get("CommandLine", "")
+                                        if summary:
+                                            clean_s = summary.strip('\"')
+                                            state["step_desc"] = f"正在执行分析: {clean_s}..."
+                                        elif "ocr" in cmd_str.lower() or "tesseract" in cmd_str.lower():
+                                            state["step_desc"] = "正在对案卷扫描件进行多线程高精度图文识别..."
+                                        elif "pdftoppm" in cmd_str.lower():
+                                            state["step_desc"] = "正在渲染案卷扫描件高清原件..."
+                                        else:
+                                            state["step_desc"] = "正在核验案件事实与法条要件..."
+                                    elif tname == "write_to_file":
+                                        state["step_desc"] = "正在起草撰写实务文书正文..."
+                                    elif tname == "manage_task":
+                                        state["step_desc"] = "正在并行调度背景审读与比对任务..."
+                                    elif tname == "schedule":
+                                        state["step_desc"] = "正在等待证据审查与图文解析收尾..."
+                                elif stype == "agent_response":
+                                    txt = su.get("content", "").strip()
+                                    if txt and not txt.startswith("`") and len(txt) > 2:
+                                        first_line = txt.split("\n")[0][:45]
+                                        state["step_desc"] = f"正在研判: {first_line}..."
+                            elif ev_type == "result":
+                                res_obj = evt.get("result", {})
+                                state["final_response"] = res_obj.get("response", "")
+                                cid = res_obj.get("conversation_id")
+                                if cid:
+                                    state["new_cid"] = cid
+                    except Exception:
+                        pass
 
-            if proc.returncode != 0 and not state["final_response"]:
-                err = "\n".join(state["stderr_lines"][-5:]) or f"Exit code: {proc.returncode}"
-                print(f"[Agent Error] {err}")
-                if progress_msg_id:
-                    err_card = card_builder.build_ai_progress_card(
-                        task_title=display_title,
-                        status_stage="error",
-                        elapsed_seconds=total_elapsed,
-                        step_desc=err,
-                        is_legal_bot=IS_LEGAL_BOT
-                    )
-                    patch_message_card(progress_msg_id, err_card)
-                reply_message(message_id, f"❌ 执行异常 ({total_elapsed}s):\n{err}")
-                return
+                proc.wait(timeout=30)
+                state["done"] = True
+                total_elapsed = int(time.time() - start_t)
+
+                if proc.returncode != 0 and not state["final_response"]:
+                    err = "\n".join(state["stderr_lines"][-5:]) or f"Exit code: {proc.returncode}"
+                    print(f"[Agent Error] {err}")
+                    if progress_msg_id:
+                        err_card = card_builder.build_ai_progress_card(
+                            task_title=display_title,
+                            status_stage="error",
+                            elapsed_seconds=total_elapsed,
+                            step_desc=err,
+                            is_legal_bot=IS_LEGAL_BOT
+                        )
+                        patch_message_card(progress_msg_id, err_card)
+                    reply_message(message_id, f"❌ 执行异常 ({total_elapsed}s):\n{err}")
+                    return
 
             # Update conversation memory
             new_cid = state["new_cid"]
@@ -1730,6 +2358,73 @@ def execute_agent_task(session_key: str, message_id: str, prompt: str, parent_ch
             task_lock.release()
         except RuntimeError:
             pass
+
+
+# ----------------- Web Clipper Helper (Non-Legal / Mingli Bot) -----------------
+_CLIP_DOMAINS = (
+    "mp.weixin.qq.com",
+    "weixin.qq.com",
+    "share.gemini.google",
+    "gemini.google.com/share/",
+    "chatgpt.com/share/",
+    "chat.openai.com/share/",
+    "chat.deepseek.com/share/",
+)
+
+
+def extract_clip_url(text: str) -> Optional[str]:
+    """若消息是纯 URL，或包含微信/Gemini/ChatGPT/DeepSeek 分享链接（且无长段额外指令），返回该 URL"""
+    t = text.strip()
+    m = re.search(r"https?://[^\s<>\"'\]）)]+", t)
+    if not m:
+        return None
+    url = m.group(0)
+    rest = t.replace(url, "").strip()
+    # 1. 纯链接（或仅带极短前缀/标点，如微信转发自带的标题或空文本）
+    if not rest:
+        return url
+    # 2. 目标平台的分享链接，且剩余文字不超过 25 字（例如顺手附带的标题）
+    url_low = url.lower()
+    if any(d in url_low for d in _CLIP_DOMAINS) and len(rest) <= 25:
+        return url
+    return None
+
+
+def handle_web_clip(message_id: str, url: str, mode: str = "auto") -> None:
+    """调用本机 web-clipper (127.0.0.1:8768) 提取全文并直接回复公网链接"""
+    import urllib.request
+    try:
+        payload = json.dumps({"url": url}).encode("utf-8")
+        req = urllib.request.Request(
+            "http://127.0.0.1:8768/clip/api/fetch",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=65) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if data.get("ok") and data.get("raw_url"):
+            txt_line = f"\n纯文本 TXT：{data['txt_url']}" if data.get("txt_url") else ""
+            if mode == "ai_clip":
+                pdf_line = ""
+                header = "🤖 AI 对话记录已提取（24小时内公网可读）"
+            elif mode == "wechat_clip":
+                pdf_line = f"\n图文 PDF（平衡压缩版）：{data['pdf_url']}" if data.get("pdf_url") else ""
+                header = "💬 微信网页全文已提取（24小时内公网可读）"
+            else:
+                pdf_line = f"\n图文 PDF（平衡压缩版）：{data['pdf_url']}" if data.get("pdf_url") else ""
+                header = "📄 网页全文已提取（24小时内公网可读）"
+            reply_message(
+                message_id,
+                f"{header}\n\n"
+                f"标题：{data.get('title', '网页内容')}\n"
+                f"方式：{data.get('method', '')} · 字数：{data.get('length', 0)}\n"
+                f"Markdown 链接：{data['raw_url']}{txt_line}{pdf_line}"
+            )
+        else:
+            reply_message(message_id, f"⚠️ 链接提取失败：{data.get('error', '未知错误')}")
+    except Exception as e:
+        reply_message(message_id, f"⚠️ 链接提取失败：{e}")
 
 
 # ----------------- Feishu Event Callback -----------------
@@ -1849,6 +2544,16 @@ def on_message_received(data: lark.im.v1.P2ImMessageReceiveV1) -> None:
 
         if not clean_text:
             return
+
+        # Handle pending Markdown -> DOCX conversion choice (1/加目录 vs 2/不加目录)
+        if session_key in PENDING_MD_CONVERSIONS:
+            norm_choice = clean_text.strip(" 。！!？?.,，\t\r\n")
+            if norm_choice in ("1", "选项1", "加目录", "1. 加目录", "1.加目录", "带目录"):
+                executor.submit(execute_md_to_docx_conversion, session_key, msg_id, True)
+                return
+            if norm_choice in ("2", "选项2", "不加目录", "2. 不加目录", "2.不加目录", "无目录", "去掉目录"):
+                executor.submit(execute_md_to_docx_conversion, session_key, msg_id, False)
+                return
 
         # Check if the session is currently locked busy processing files/OCR
         file_busy = is_session_file_busy(session_key)
@@ -1971,6 +2676,165 @@ def on_message_received(data: lark.im.v1.P2ImMessageReceiveV1) -> None:
             cmd_materials(session_key, msg_id, parts, parent_chat_id)
             return
 
+        # mybot (原命理机器人) 专属菜单栏指令分发
+        if not IS_LEGAL_BOT:
+            menu_key = strip_brackets.strip()
+            menu_key_lower = menu_key.lower()
+
+            # 1. 初始化：清空上下文、待处理模式与本会话排盘缓存
+            if menu_key == "初始化":
+                session_mgr.reset_conversation(session_key, status="idle")
+                PENDING_MD_CONVERSIONS.pop(session_key, None)
+                MYBOT_PENDING_MODE.pop(session_key, None)
+                MYBOT_LAST_GENERATED_DOCX.pop(session_key, None)
+                cache = load_paipan_cache()
+                changed = False
+                for k in (session_key, parent_chat_id):
+                    if k and k in cache:
+                        cache.pop(k, None)
+                        changed = True
+                if changed:
+                    save_paipan_cache(cache)
+                reply_message(
+                    msg_id,
+                    "✨ **【mybot 已初始化】**\n\n"
+                    "当前会话上下文、待处理模式与排盘记录已彻底清空。\n"
+                    "请点击下方菜单或直接发送指令开始新任务。"
+                )
+                return
+
+            # 2. 命理 -> 排盘：调用原排盘程序并给出排盘结果
+            if menu_key == "排盘":
+                MYBOT_PENDING_MODE.pop(session_key, None)
+                cmd_paipan(session_key, msg_id, "排盘", parent_chat_id)
+                return
+
+            # 3. 命理 -> 解读：基于本会话最近排盘结果调用 LLM 解读；若未排盘则提示先排盘
+            if menu_key == "解读":
+                MYBOT_PENDING_MODE.pop(session_key, None)
+                cache = load_paipan_cache()
+                paipan_data = cache.get(session_key) or (cache.get(parent_chat_id) if parent_chat_id else None)
+                if not paipan_data:
+                    reply_message(
+                        msg_id,
+                        "⚠️ **尚未检测到排盘结果**\n\n"
+                        "请先点击【排盘】菜单（或发送“排盘 城市 时间”）生成排盘结果后，再点击【解读】。"
+                    )
+                    return
+                interpret_prompt = (
+                    "请根据以下最近一次的排盘结果，进行全面、专业、条理清晰的命理解读与综合分析：\n\n"
+                    f"{paipan_data}"
+                )
+                executor.submit(execute_agent_task, session_key, msg_id, interpret_prompt, parent_chat_id)
+                return
+
+            # 4. 格式 -> md转word：调用原 md转word 程序和逻辑
+            if menu_key_lower == "md转word":
+                MYBOT_PENDING_MODE[session_key] = "md_to_word"
+                if session_key in PENDING_MD_CONVERSIONS and PENDING_MD_CONVERSIONS[session_key]:
+                    choice_card = build_md_convert_choice_card(session_key, PENDING_MD_CONVERSIONS[session_key])
+                    reply_message(msg_id, choice_card, "interactive")
+                else:
+                    reply_message(
+                        msg_id,
+                        "📄 **【MD 转 Word 模式已开启】**\n\n"
+                        "请直接上传 `.md` / `.markdown` 文件，或发送 `.md` 文件链接，我将按原排版逻辑为您提供【加目录 / 不加目录】选项并生成 Word (.docx) 文件。"
+                    )
+                return
+
+            # 5. 格式 -> word转pdf：优先衔接上次 md转word 的输出，其次取最近上传的 Word 文件；否则等待上传或发送链接
+            if menu_key_lower == "word转pdf":
+                last_docx = MYBOT_LAST_GENERATED_DOCX.get(session_key)
+                if last_docx and os.path.exists(last_docx.get("dest_path", "")):
+                    reply_message(msg_id, f"⏳ 正在将上次生成的 Word 文件《{last_docx['file_name']}》转为 PDF 并按平衡算法压缩...")
+                    executor.submit(execute_word_to_pdf_conversion, session_key, msg_id, [last_docx])
+                    return
+
+                sess = session_mgr.get_session(session_key, parent_chat_id)
+                recent_words = [
+                    {
+                        "file_name": f.get("name", "document.docx"),
+                        "dest_path": f.get("path", ""),
+                        "materials_dir": os.path.dirname(f.get("path", "")),
+                        "timestamp": datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
+                    }
+                    for f in sess.get("pending_files", [])
+                    if f.get("path") and os.path.exists(f.get("path")) and f.get("name", "").lower().endswith((".docx", ".doc"))
+                ]
+                if recent_words:
+                    reply_message(msg_id, f"⏳ 正在将最近上传的 Word 文件《{recent_words[-1]['file_name']}》转为 PDF 并按平衡算法压缩...")
+                    executor.submit(execute_word_to_pdf_conversion, session_key, msg_id, [recent_words[-1]])
+                else:
+                    MYBOT_PENDING_MODE[session_key] = "word_to_pdf"
+                    reply_message(
+                        msg_id,
+                        "📄 **【Word 转 PDF（平衡压缩）模式已开启】**\n\n"
+                        "请直接上传 `.docx` / `.doc` 文件，或发送 Word 文件链接，我将自动转换为 PDF 并按平衡算法压缩后返回下载链接。"
+                    )
+                return
+
+            # 6. 格式 -> pdf压缩：按平衡算法压缩 PDF
+            if menu_key_lower == "pdf压缩":
+                sess = session_mgr.get_session(session_key, parent_chat_id)
+                recent_pdfs = [
+                    {
+                        "file_name": f.get("name", "document.pdf"),
+                        "dest_path": f.get("path", ""),
+                        "materials_dir": os.path.dirname(f.get("path", "")),
+                        "timestamp": datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
+                    }
+                    for f in sess.get("pending_files", [])
+                    if f.get("path") and os.path.exists(f.get("path")) and f.get("name", "").lower().endswith(".pdf")
+                ]
+                if recent_pdfs:
+                    reply_message(msg_id, f"⏳ 正在对最近上传的 PDF《{recent_pdfs[-1]['file_name']}》执行平衡算法压缩...")
+                    executor.submit(execute_pdf_balanced_compression, session_key, msg_id, [recent_pdfs[-1]])
+                else:
+                    MYBOT_PENDING_MODE[session_key] = "pdf_compress"
+                    reply_message(
+                        msg_id,
+                        "🗜️ **【PDF 平衡算法压缩模式已开启】**\n\n"
+                        "请直接上传 `.pdf` 文件，或发送 PDF 文件链接，我将按平衡算法压缩（保留矢量文字与清晰度，大幅减小体积）并返回下载链接。"
+                    )
+                return
+
+            # 7. 网页提取 -> AI对话提取
+            if menu_key_lower == "ai对话提取":
+                MYBOT_PENDING_MODE[session_key] = "ai_clip"
+                reply_message(
+                    msg_id,
+                    "🤖 **【AI 对话提取模式已开启】**\n\n"
+                    "请直接发送 ChatGPT / Gemini / DeepSeek / Claude / Grok 分享链接，我将提取完整对话记录并生成 Markdown (.md) 与纯文本 (.txt) 链接。"
+                )
+                return
+
+            # 8. 网页提取 -> 微信网页提取
+            if menu_key == "微信网页提取":
+                MYBOT_PENDING_MODE[session_key] = "wechat_clip"
+                reply_message(
+                    msg_id,
+                    "💬 **【微信网页提取模式已开启】**\n\n"
+                    "请直接发送微信公众号或朋友圈网页链接，我将提取全文生成 Markdown (.md)、纯文本 (.txt)，并同步生成平衡压缩版图文 PDF。"
+                )
+                return
+
+            # 文件链接处理 & Web Clipper：优先处理格式转换模式或直链文件（.md/.docx/.doc/.pdf），否则走网页提取
+            clip_url = extract_clip_url(clean_text)
+            if clip_url:
+                active_mode = MYBOT_PENDING_MODE.get(session_key, "")
+                if active_mode in ("md_to_word", "word_to_pdf", "pdf_compress"):
+                    MYBOT_PENDING_MODE.pop(session_key, None)
+                    executor.submit(handle_file_url_for_mybot, session_key, msg_id, clip_url, active_mode)
+                    return
+                if _detect_direct_file_ext(clip_url):
+                    executor.submit(handle_file_url_for_mybot, session_key, msg_id, clip_url, "")
+                    return
+                active_clip_mode = MYBOT_PENDING_MODE.pop(session_key, "auto")
+                if active_clip_mode not in ("ai_clip", "wechat_clip"):
+                    active_clip_mode = "auto"
+                executor.submit(handle_web_clip, msg_id, clip_url, active_clip_mode)
+                return
+
         # Route Command or Dispatch Agent Task
         if is_paipan_command(clean_text):
             cmd_paipan(session_key, msg_id, clean_text, parent_chat_id)
@@ -2001,7 +2865,12 @@ def main():
     # Sync and auto-bind all current channels to local projects
     sync_all_chats()
 
-    handler = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(on_message_received).build()
+    handler = (
+        lark.EventDispatcherHandler.builder("", "")
+        .register_p2_im_message_receive_v1(on_message_received)
+        .register_p2_card_action_trigger(on_card_action)
+        .build()
+    )
     ws_client = lark.ws.Client(app_id=APP_ID, app_secret=APP_SECRET, event_handler=handler, log_level=lark.LogLevel.INFO)
     print("WebSocket 监听建立成功，服务持续运行中...")
     ws_client.start()
