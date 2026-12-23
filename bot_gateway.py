@@ -1460,6 +1460,116 @@ def download_file_from_url(session_key: str, url: str, default_ext: str = "") ->
     }
 
 
+def handle_url_relay_for_mybot(session_key: str, message_id: str, url: str) -> None:
+    """文件外网传内网：由服务器下载外网文件并保存到 web-clipper 临时文件目录（24h清理），返回 https://my.hugehot.com/clip/file/..."""
+    import mimetypes
+    import secrets
+    import ssl
+
+    file_dir = Path("/home/shenb/agy/web-clipper/data/file")
+    file_dir.mkdir(parents=True, exist_ok=True)
+    clip_id = secrets.token_hex(4)
+    tmp_path = file_dir / f".{clip_id}.tmp"
+    final_path = file_dir / clip_id
+    max_bytes = 500 * 1024 * 1024  # 500 MB 上限
+
+    try:
+        t0 = time.time()
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "Accept": "*/*",
+            },
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=120, context=ctx) as resp:
+            status = getattr(resp, "status", 200)
+            if status != 200:
+                raise RuntimeError(f"HTTP 状态码异常 ({status})")
+
+            content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            content_disp = resp.headers.get("Content-Disposition") or ""
+
+            # 若返回的是 HTML 网页且无附件声明，则判定为无文件
+            if content_type in ("text/html", "application/xhtml+xml") and "attachment" not in content_disp.lower():
+                raise ValueError(f"该网址返回的是网页内容（{content_type}），未检测到可下载文件，请提供文件直链。")
+
+            # 解析文件名：优先 Content-Disposition，其次 URL 路径，最后按 Content-Type 推断
+            filename = ""
+            m_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)", content_disp)
+            if m_star:
+                filename = urllib.parse.unquote(m_star.group(1).strip().strip('"'))
+            else:
+                m_plain = re.search(r'filename\s*=\s*"?([^";]+)"?', content_disp)
+                if m_plain:
+                    raw_fn = m_plain.group(1).strip()
+                    try:
+                        raw_fn = raw_fn.encode("latin-1").decode("utf-8")
+                    except Exception:
+                        pass
+                    filename = urllib.parse.unquote(raw_fn)
+
+            if not filename:
+                url_path = urllib.parse.unquote(urllib.parse.urlparse(resp.geturl() or url).path)
+                base = os.path.basename(url_path.rstrip("/"))
+                if base and "." in base and len(base) <= 180:
+                    filename = base
+
+            if not filename:
+                ext = mimetypes.guess_extension(content_type) or ".bin"
+                if ext == ".jpe":
+                    ext = ".jpg"
+                filename = f"file_{clip_id}{ext}"
+
+            # 清理文件名中的路径分隔符等非法字符
+            filename = re.sub(r'[\\/:*?"<>|\r\n]+', "_", filename).strip() or f"file_{clip_id}.bin"
+
+            total = 0
+            with open(tmp_path, "wb") as fp:
+                while True:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError("文件体积超过 500 MB 限制，已中止下载。")
+                    fp.write(chunk)
+
+        if total == 0:
+            raise ValueError("下载的文件为空（0 字节），未检测到有效文件。")
+
+        os.replace(tmp_path, final_path)
+        dt = max(time.time() - t0, 0.01)
+        size_mb = total / (1024 * 1024)
+        speed_mb = size_mb / dt
+        size_str = f"{size_mb:.2f} MB" if size_mb >= 1 else f"{total / 1024:.1f} KB"
+        encoded_name = urllib.parse.quote(filename)
+        download_url = f"https://my.hugehot.com/clip/file/{clip_id}/{encoded_name}"
+
+        print(f"[URL Relay] {url} -> {final_path} ({filename}, {size_str}, {dt:.2f}s) -> {download_url}")
+        reply_message(
+            message_id,
+            f"📦 **【文件外网传内网完成】**\n\n"
+            f"• **文件名**：`{filename}`\n"
+            f"• **文件大小**：{size_str}（耗时 {dt:.2f}s，{speed_mb:.2f} MB/s）\n"
+            f"• **下载地址**：{download_url}\n\n"
+            f"⏳ 以上临时下载地址保留 **24 小时**，过期自动清理。"
+        )
+    except Exception as e:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        print(f"[URL Relay Error] {url} -> {e}")
+        reply_message(message_id, f"❌ **文件获取失败**：{e}")
+
+
 def handle_file_url_for_mybot(session_key: str, message_id: str, url: str, mode: str = "") -> None:
     """处理 mybot 收到的 .md / .docx / .doc / .pdf 文件链接，按模式或文件类型自动分派。"""
     ext_hint = _detect_direct_file_ext(url)
@@ -1946,6 +2056,35 @@ def handle_incoming_file(session_key: str, message_id: str, file_key: str, file_
 
 
 # ----------------- Agent Task Execution -----------------
+def strip_markdown_to_txt(text: str) -> str:
+    """Strip Markdown syntax from text and return clean plain text (TXT) for the legal bot."""
+    if not text:
+        return text
+    s = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Remove fenced code block markers (```lang and ```)
+    s = re.sub(r"^\s*```[a-zA-Z0-9_-]*\s*$", "", s, flags=re.MULTILINE)
+    # Remove Markdown horizontal rules (---, ***, ___)
+    s = re.sub(r"^\s*([-*_])(?:\s*\1){2,}\s*$", "", s, flags=re.MULTILINE)
+    # Remove heading hashes at line start (#, ##, ###, ...)
+    s = re.sub(r"^[ \t]*#{1,6}[ \t]+", "", s, flags=re.MULTILINE)
+    s = re.sub(r"^[ \t]*#{1,6}(?=[^\s#])", "", s, flags=re.MULTILINE)
+    # Remove blockquote markers (>)
+    s = re.sub(r"^[ \t]*>[ \t]?", "", s, flags=re.MULTILINE)
+    # Convert unordered list markers (- / * / + at line start) to plain text bullets or remove
+    s = re.sub(r"^([ \t]*)[-*+][ \t]+", r"\1", s, flags=re.MULTILINE)
+    # Convert Markdown links [label](url) -> label
+    s = re.sub(r"!?\[([^\]]*)\]\([^)]+\)", r"\1", s)
+    # Remove bold/italic markers (**text**, __text__, *text*)
+    s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
+    s = re.sub(r"__(.+?)__", r"\1", s)
+    s = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"\1", s)
+    # Remove inline code backticks (`code`)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    # Collapse 3+ consecutive newlines into 2
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
 def execute_agent_task(session_key: str, message_id: str, prompt: str, parent_chat_id: str = None):
     """Executes prompt via the configured engine (agy CLI / pi / myai HTTP) serialized per session_key and returns response."""
     file_busy = is_session_file_busy(session_key)
@@ -2037,7 +2176,7 @@ def execute_agent_task(session_key: str, message_id: str, prompt: str, parent_ch
                     f"   - 本次研判与文书起草，严格仅限依据上方【本案唯一在案材料清单】中列明的文件及本次对话事实！\n"
                     f"   - 绝对禁止访问父目录（..）或搜索 `/home/shenb/.gemini/antigravity-cli/scratch` 下的其他文件夹！\n"
                     f"   - 若用户指令中点名了特定当事人（例如某公司或某自然人），但上方【本案唯一在案材料清单】中完全没有该当事人的相关材料，请立即停止起草并明确告知用户：“当前在案材料为《...》，未包含您提及的【XXX】相关案卷，请确认是否漏传文件或重新上传”，绝对禁止拿其他无关案件当事人强行拼凑！\n"
-                    f"6. 全文纯文本呈现，绝对禁止出现任何外部意见链接或URL网址。"
+                    f"6. 全文必须采用纯文本（TXT）格式输出，严禁使用任何 Markdown 标记符号（包括但不限于 `#`、`##`、`###`、`**`、`*`、`>`、`` ` ``、`---` 等），标题与层级请直接使用中文序号（如“一、”“（一）”“1.”）和空行排版，且绝对禁止出现任何外部意见链接或URL网址。"
                 )
             else:
                 actual_prompt = (
@@ -2064,7 +2203,7 @@ def execute_agent_task(session_key: str, message_id: str, prompt: str, parent_ch
                 f"1. 严格以甘肃乾祐律师事务所专业法律智能助手身份办理。\n"
                 f"2. 【防串案最高铁律】：绝对禁止调用任何工具去读取或搜索本地磁盘上的历史文件夹或旧案材料！当前案件没有任何已上传附件，仅限依据用户在上方【用户指令/案情诉求】中直接输入的文字事实进行法律研判或文书起草。\n"
                 f"3. 若用户要求“根据以上信息/上述材料”为某特定当事人出具答辩状/意见书/代理词，但对话中既未上传该案材料也未描述具体案情事实，请直接礼貌提示用户先上传该案的起诉状/上诉状/判决书或输入基本案情（提示：若刚发送了多份文件未识别，可重新发送），严禁凭空编造或引用任何历史案件！\n"
-                f"4. 严格遵循民事诉讼举证责任分配规则及民商事实体法要件，全文纯文本呈现，严禁任何外部URL链接。"
+                f"4. 严格遵循民事诉讼举证责任分配规则及民商事实体法要件；全文必须采用纯文本（TXT）格式输出，严禁使用任何 Markdown 标记符号（包括但不限于 `#`、`##`、`###`、`**`、`*`、`>`、`` ` ``、`---` 等），标题与层级请直接使用中文序号和空行排版，严禁任何外部URL链接。"
             )
         else:
             actual_prompt = clean_prompt
@@ -2330,7 +2469,8 @@ def execute_agent_task(session_key: str, message_id: str, prompt: str, parent_ch
 
             resp_text = state["final_response"].strip() or "✅ 任务执行完毕。"
             if IS_LEGAL_BOT:
-                resp_text += "\n\n---\n💡 办案提示：您可继续针对本案追问、补充材料，或点击【意见书】【答辩词】【代理词】出具其他文书；若需办理其他新案件，请先点击或发送【新案件】。"
+                resp_text = strip_markdown_to_txt(resp_text)
+                resp_text += "\n\n💡 办案提示：您可继续针对本案追问、补充材料，或点击【意见书】【答辩词】【代理词】出具其他文书；若需办理其他新案件，请先点击或发送【新案件】。"
             elif has_pending:
                 session_mgr.clear_pending_files(session_key)
 
@@ -2818,10 +2958,24 @@ def on_message_received(data: lark.im.v1.P2ImMessageReceiveV1) -> None:
                 )
                 return
 
-            # 文件链接处理 & Web Clipper：优先处理格式转换模式或直链文件（.md/.docx/.doc/.pdf），否则走网页提取
+            # 9. 网页文件 -> 文件外网传内网
+            if menu_key == "文件外网传内网":
+                MYBOT_PENDING_MODE[session_key] = "url_relay"
+                reply_message(
+                    msg_id,
+                    "🌐 **【文件外网传内网模式已开启】**\n\n"
+                    "请直接发送外网文件下载链接，我将由服务器下载并生成 `https://my.hugehot.com/clip/file/...` 临时下载地址（保留 24 小时，过期自动清理）。"
+                )
+                return
+
+            # 文件链接处理 & Web Clipper：优先处理外网传内网/格式转换模式或直链文件（.md/.docx/.doc/.pdf），否则走网页提取
             clip_url = extract_clip_url(clean_text)
             if clip_url:
                 active_mode = MYBOT_PENDING_MODE.get(session_key, "")
+                if active_mode == "url_relay":
+                    MYBOT_PENDING_MODE.pop(session_key, None)
+                    executor.submit(handle_url_relay_for_mybot, session_key, msg_id, clip_url)
+                    return
                 if active_mode in ("md_to_word", "word_to_pdf", "pdf_compress"):
                     MYBOT_PENDING_MODE.pop(session_key, None)
                     executor.submit(handle_file_url_for_mybot, session_key, msg_id, clip_url, active_mode)
